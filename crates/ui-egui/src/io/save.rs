@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use std::time::Duration;
 
 // The save panel's flow is the desktop's (craft-dialogs is native only); the web downloads.
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,13 +93,12 @@ impl Waker {
         *self.wakes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits until the comparisons' threads have given at least `count` wakes.
+    /// Whether the comparison threads give at least `count` wakes within `timeout`.
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    fn wait_for(&self, count: u64) {
-        let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
-        while *wakes < count {
-            wakes = self.woke.wait(wakes).unwrap_or_else(PoisonError::into_inner);
-        }
+    fn wait_for(&self, count: u64, timeout: Duration) -> bool {
+        let wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (wakes, _) = self.woke.wait_timeout_while(wakes, timeout, |wakes| *wakes < count).unwrap_or_else(PoisonError::into_inner);
+        *wakes >= count
     }
 }
 
@@ -245,7 +246,9 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
 /// yet committed, which the save would write (typing in progress is saved, as by any Save), or
 /// writing it activates its document, which would put it under an open dialog or file picker of
-/// another document, cancel a drag in progress in the active one, or fail while a script runs.
+/// another document, cancel a drag in progress in the active one, or fail while a script runs. A
+/// panel shown in an icon column's flyout asks nothing, so the save does not wait for it to close
+/// ([`VectorcraftApp::dialog_has_keys`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
     if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
@@ -253,7 +256,7 @@ fn held(app: &VectorcraftApp, uid: u64) -> bool {
     }
     let active = app.session.active();
     active.map(|d| d.uid) != Some(uid)
-        && (app.any_dialog_open()
+        && (app.dialog_has_keys()
             || app.file_dialog_open()
             || active.is_some_and(|d| d.interaction.is_some())
             || app.canvas.grab.is_some()
@@ -492,7 +495,7 @@ pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
     }
     // Each answer taken from a comparison's thread is followed by one wake from that thread: the
     // wait ends once every answer taken so far has its wake, so no other wake stands in for one.
-    app.saves.waker.wait_for(app.saves.answers);
+    wait_for_compare_wakes(app, app.saves.answers);
 }
 
 /// Wakes the saves' watcher from a thread named `thread`, as a watcher thread does, and gives how
@@ -515,7 +518,7 @@ pub(crate) fn awaited_wakes(app: &VectorcraftApp) -> u64 {
 /// Waits until the comparisons' threads have given at least `count` wakes since the app started.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn wait_for_compare_wakes(app: &VectorcraftApp, count: u64) {
-    app.saves.waker.wait_for(count);
+    assert!(app.saves.waker.wait_for(count, Duration::from_secs(30)), "expected {count} save comparison wakes, received {}", app.saves.waker.count());
 }
 
 /// Waits for the digest of the active document's file, the version it was opened or last saved
@@ -913,8 +916,8 @@ pub(crate) struct WriteContext {
     pub(crate) over: Option<DialogId>,
 }
 
-/// [`write_named_as`], a failed write told over the dialog `over` when there is one.
-fn write_named_in(
+/// Write with the caller's file types and picker lifetime, reporting write errors over `over`.
+pub(crate) fn write_named_in(
     app: &mut VectorcraftApp,
     context: WriteContext,
     path: Option<String>,
@@ -1830,6 +1833,16 @@ mod tests {
 
     use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
     use crate::{Services, VectorcraftApp};
+
+    /// A missing comparison wake ends the wait even if no worker can notify it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_missing_save_comparison_wake_does_not_wait_forever() {
+        let app = VectorcraftApp::new(Session::new(), Services::default());
+        assert!(!app.saves.waker.wait_for(1, super::Duration::ZERO));
+        assert_eq!(super::wake_from(&app, super::COMPARE_THREAD), 1);
+        assert!(app.saves.waker.wait_for(1, super::Duration::ZERO));
+    }
 
     /// Outside the web, a save that names no file is refused: nothing is written and the document
     /// stays modified (#11305).
