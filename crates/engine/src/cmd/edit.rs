@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return",
             always,
             undo_group_end
         ),
@@ -729,7 +729,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     s.put_back_interaction();
     let typing = typing_in_progress(s);
-    match s.unapplied_interaction_preview().filter(|_| !s.previewing) {
+    match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
@@ -826,6 +826,16 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
     m.export_settings = want.export_settings;
 }
 
+fn prune_reselect_target(st: &mut crate::DocState) {
+    let Some(last) = &mut st.last_selection_cmd else { return };
+    if last.target.is_some_and(|id| st.doc.node(id).is_none()) {
+        last.undone_target = last.target.take();
+    }
+    if last.undone_target.is_some_and(|id| st.doc.node(id).is_some()) {
+        last.target = last.undone_target.take();
+    }
+}
+
 fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let menu = s.menu.clone();
@@ -838,6 +848,13 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
+    let group_step = st.undo_group.as_mut().is_some_and(|group| {
+        let recorded = group.first.as_ref().is_some_and(|first| Arc::ptr_eq(first, &e.doc));
+        if recorded {
+            group.first = None;
+        }
+        recorded
+    });
     let label = e.label.clone();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
@@ -849,6 +866,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
+    turned.group_redo = group_step;
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
@@ -859,12 +877,16 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
+    // Move ordinary stamps for IDs the restored allocator can give to a new object.
+    let previous_next_id = turned.doc.peek_next_id();
+    turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
-    st.history_restores += 1;
+    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
+    prune_reselect_target(st);
     // Guides locked and slices locked or hidden since the step was made stay deselected.
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
     st.sync_new_art();
@@ -912,6 +934,11 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
+    if e.group_redo
+        && let Some(group) = &mut st.undo_group
+    {
+        group.first = Some(turned.doc.clone());
+    }
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
@@ -922,12 +949,15 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
+    st.svg_source_targets.extend(e.svg_source_targets);
+    let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();
-    st.history_restores += 1;
+    st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
+    prune_reselect_target(st);
     crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
     st.sync_new_art();
     super::maskedit::follow_history(st, editing);
@@ -960,6 +990,14 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     let cleared = st.history.undo.len() + st.history.redo.len();
     st.history.undo.clear();
     st.history.redo.clear();
+    if let Some(last) = &mut st.last_selection_cmd {
+        last.undone_target = None;
+    }
+    if let Some(group) = &mut st.undo_group {
+        group.redo.clear();
+        group.earlier_redo.clear();
+        group.undone_target = None;
+    }
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }
@@ -1020,7 +1058,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
 /// `selection` for an undo (redo) step, sharing that of `like`, the step beside it, when the same.
 fn shared_selection(selection: vectorcraft_doc::Selection, like: Option<&crate::HistoryEntry>) -> Arc<vectorcraft_doc::Selection> {
     match like {
-        Some(l) if *l.selection == selection => l.selection.clone(),
+        Some(l) if *l.selection == selection && l.selection.pen_endpoint.0 == selection.pen_endpoint.0 => l.selection.clone(),
         _ => Arc::new(selection),
     }
 }

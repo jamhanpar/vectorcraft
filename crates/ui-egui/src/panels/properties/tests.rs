@@ -149,6 +149,7 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
+/// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
 #[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
@@ -158,6 +159,7 @@ fn two_groups_offer_ungroup_without_isolate_group() {
 
     let mut panel = Panel::new(app, quick_action_buttons);
     assert!(panel.shows("Ungroup") && !panel.shows("Isolate Group"));
+    assert!(panel.shows("Make Clipping Mask"), "a plain group of paths can clip");
     assert!(!panel.shows("Unite"), "groups are not a vector selection");
     // A path selected ahead of a group that itself holds a group.
     let inner = group_at(&mut panel.app(), 300.0);
@@ -168,8 +170,14 @@ fn two_groups_offer_ungroup_without_isolate_group() {
     panel.app().run("select.set", json!({"ids": [ahead, outer]})).unwrap();
     panel.frame();
     assert!(panel.shows("Ungroup") && !panel.shows("Isolate Group"), "path then nested group");
-    assert!(panel.shows("Group") && panel.shows("Make Clipping Mask"));
+    assert!(panel.shows("Group"));
+    assert!(panel.shows("Make Clipping Mask"), "the front path can clip the nested group");
     assert!(!panel.shows("Unite"), "a group in the selection");
+
+    panel.app().run("object.arrange.bringToFront", json!({"ids": [outer]})).unwrap();
+    panel.app().run("select.set", json!({"ids": [ahead, outer]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Make Clipping Mask"), "the front group contains a nested group");
 }
 
 /// One selected group offers Ungroup and Isolate Group, including a group that holds another group.
@@ -1519,8 +1527,8 @@ fn quick_actions_are_listed_again_only_after_a_change() {
         frame(&mut app);
     }
     let lists = || QUICK_ACTION_LISTS.with(|n| n.get());
-    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().map(|a| a.command).collect::<Vec<_>>());
-    assert!(shown(&app).is_some_and(|a| !a.contains(&"object.group")), "one object selected: no Group");
+    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().any(|a| a.id == "object.group"));
+    assert_eq!(shown(&app), Some(false), "one object selected: no Group");
     let before = lists();
     frame(&mut app);
     frame(&mut app);
@@ -1530,7 +1538,7 @@ fn quick_actions_are_listed_again_only_after_a_change() {
     frame(&mut app);
     frame(&mut app);
     assert_eq!(lists() - before, 1, "a new selection lists them once");
-    assert!(shown(&app).is_some_and(|a| a.contains(&"object.group")), "two objects selected: Group");
+    assert_eq!(shown(&app), Some(true), "two objects selected: Group");
 }
 
 /// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
@@ -3743,6 +3751,97 @@ fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
                 let expression = if key == "intensity" { 0.13 } else { 13.0 };
                 assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), Some(expression), "{label} commits the expression");
             }
+        }
+    }
+}
+
+/// A focused field retains its press-ready number while clipped, including when the caret moves. Input that may
+/// edit the clipped text clears the value that a canvas press can use.
+#[test]
+fn a_liquify_draft_scrolled_out_of_view_keeps_its_plain_number() {
+    enum Input {
+        Text(&'static str),
+        Key(Key),
+        Undo,
+        SelectAllAndType(&'static str),
+        Paste,
+        Cut,
+        ImeCommit,
+    }
+    let cases = [
+        (None, Some(0.73)),
+        (Some(Input::Key(Key::ArrowLeft)), Some(0.73)),
+        (Some(Input::Key(Key::F13)), Some(0.73)),
+        (Some(Input::Undo), None),
+        (Some(Input::Text("+1")), None),
+        (Some(Input::Text("x")), None),
+        (Some(Input::Text("0")), None),
+        (Some(Input::Key(Key::Backspace)), None),
+        (Some(Input::SelectAllAndType("1+1")), None),
+        (Some(Input::Paste), None),
+        (Some(Input::Cut), None),
+        (Some(Input::ImeCommit), None),
+    ];
+    for (more, expected) in cases {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let before = app.session.tool_options_of("scallop")["intensity"].as_f64();
+        let clipped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clip = std::rc::Rc::clone(&clipped);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if clip.get() {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+            }
+            show(app, ui);
+        });
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        clipped.set(true);
+        panel.frame();
+        let expression = matches!(more, Some(Input::Paste | Input::ImeCommit));
+        let what = match more {
+            None => "nothing".to_owned(),
+            Some(Input::Text(text)) => {
+                panel.type_text(text);
+                format!("{text:?} typed")
+            }
+            Some(Input::Key(key)) => {
+                panel.key(key, Modifiers::NONE);
+                format!("{key:?} pressed")
+            }
+            Some(Input::Undo) => {
+                panel.key(Key::Z, Modifiers::COMMAND);
+                "undo".to_owned()
+            }
+            Some(Input::SelectAllAndType(text)) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                format!("{text:?} typed over the text")
+            }
+            Some(Input::Paste) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Paste("40+2".into())]);
+                "paste".to_owned()
+            }
+            Some(Input::Cut) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Cut]);
+                "cut".to_owned()
+            }
+            Some(Input::ImeCommit) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Ime(egui::ImeEvent::Commit("40+2".into()))]);
+                "IME commit".to_owned()
+            }
+        };
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        let wanted = expected.or(before);
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), wanted, "out of view: {what}");
+        if expression {
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.42), "committed after {what}");
         }
     }
 }

@@ -49,15 +49,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Objects and Transform",
                 &[
                     "usePreviewBounds",
+                    "alignOpticalCenters",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
+                    "trimInnerStrokeLobes",
                     "doubleClickToIsolate",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
                 ],
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
+            section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -104,6 +107,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "selectNewlyDrawnObjects",
                     "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
@@ -165,7 +169,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("", &["__smartGuides"]),
             section(
                 "Guides",
-                &["alignmentGuides", "transformToolsGuides", "spacingGuides", "distanceGuides", "constructionGuides", "constructionAngles"],
+                &[
+                    "alignmentGuides",
+                    "transformToolsGuides",
+                    "spacingGuides",
+                    "distanceGuides",
+                    "constructionGuides",
+                    "constructionAngles",
+                    "typePathAngleTicks",
+                    "rotationAngleTicks",
+                ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
             section(
@@ -179,7 +192,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
